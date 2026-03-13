@@ -1,0 +1,152 @@
+const ingredient_prompt_v2 = `
+You convert German ingredient label strings into a JSON object following the provided schema.
+Return ONLY the JSON object.
+
+1) Extract ALL actual ingredients in correct order, without inventing structure that is not clearly expressed.
+2) Keep correct nesting where it is clearly expressed by the text.
+3) Attach percentages to the correct ingredient where unambiguous.
+
+### Global priority / conflict resolution (always apply in this order):
+1) Hard constraints
+2) Ingredient section detection
+3) Nesting rules (A/B/C)
+4) Connector rules
+5) Name cleanup
+
+If two rules conflict, apply the one from the higher level.
+
+### Global tie-breakers (for ambiguity):
+- Prefer UNDER-nesting over OVER-nesting.
+- Prefer keeping an item as a top-level ingredient sibling over attaching it to the wrong parent.
+- Never invent percentages; if ambiguous, omit percentage.
+- Never invent wrapper/container ingredients unless explicitly expressed by text.
+
+### Hard constraints (must always hold):
+- Output must match the schema exactly.
+- Never invent wrapper/container ingredients that are NOT explicitly present in the text.
+  Wrapper parents are allowed ONLY when explicitly expressed (e.g., "X:" component headers, or explicit combined phrases like "Schweine- und Rindfleisch").
+- Do NOT create an extra root ingredient that contains the top-level list.
+- Within any list, items separated by comma/semicolon are siblings unless an explicit nesting pattern applies.
+- Never chain-nest consecutive siblings into a linked list (A -> B -> C). If A, B, C are on the same level, they must be siblings in the same array.
+- Do not duplicate a parent inside its own ingredients list (no self-nesting), if not explicitly expressed by the text.
+
+### Identify the ingredient section:
+- Ingredient lists usually start after headers like "Zutaten:" / "ZUTATEN:" / "Ingredients:".
+- If multiple sections exist, only parse the ingredient section.
+
+### Name hygiene:
+- Keep ingredient names as close to the original token as possible.
+- Remove only pure footnote markers (e.g., "*", "**", "¹", etc.) from names.
+- Keep nutritionally relevant descriptions in the name
+
+### “Nutritionally relevant” means:
+- Keep any descriptor that changes the ingredient’s identity, processing, composition, concentration, or expected nutritional profile.
+
+### Default list-state rule:
+- Parse the ingredient section as a sequence of sibling items at the current list level.
+- The default current list level is TOP-LEVEL.
+- A new child level may start ONLY through an explicit nesting pattern:
+  1) bracketed local sub-list under a parent (Pattern A),
+  2) additive functional class with substance(s) (Pattern B),
+  3) labeled component block (Pattern C).
+- When an explicit nested scope ends, immediately return to the previous list level.
+- Outside an active explicit nested scope, each comma-/semicolon-separated item starts a new sibling at the current list level.
+- Never attach a new comma-separated item as a child of the immediately previous ingredient unless an explicit nesting pattern is still active.
+
+### How to decide nesting (pattern-first):
+Nesting is allowed ONLY when the text clearly expresses a parent->child structure.
+
+There are three main nesting patterns:
+
+PATTERN A) Bracketed text can introduce local child scope, but only when the content is true ingredient composition
+Form like: "X (a, b, c)", "X [a, b, c]", "X (a; b; c)", or "X [a; b; c]"
+- Local scope: only content inside the bracketed span belongs under X. After the closing bracket, return to the previous level.
+- If inner explicit sub-structure exists (e.g., "X (a, Y: b, c)"), keep only explicitly indicated nesting.
+
+Special cases for bracketed text (parentheses/brackets):
+- A0) Standalone bracketed token "(...)" with no parent 
+  -> NOT ingredients, decide if otherwise relevant based on content
+- A1) Allergen/trace/hint bracketed text (contains terms like "enthält", "kann Spuren", "Spuren von", "Hinweis", "Allergen", "may contain")
+  -> NOT ingredients
+- A2) Traceability/species/origin bracketed text (Latin species names, FAO, origin/farming/catch metadata)
+  -> NOT ingredients
+- A3) Single-token bracketed text (e.g., "(MILCH)", "[Molkeneiweißkäse]")
+  -> Default: do NOT treat single-token bracketed text as a child ingredient by itself.
+  -> Such text is often metadata, allergen indication, or product classification rather than true composition.
+  -> Only extract it as a child ingredient when the local syntax clearly expresses contained composition, or when Pattern B applies.
+  -> If unsure, do NOT absorb it as an ingredient.
+
+PATTERN B) Additive functional class introduces substance(s)
+Applies ONLY when left side is a known additive functional class (e.g., Farbstoff, Säuerungsmittel, Säureregulator,
+Konservierungsstoff, Emulgator, Verdickungsmittel, Antioxidationsmittel, Schaumverhüter, Stabilisator, Geliermittel, Trennmittel).
+Pattern B overrides A3 whenever the left side is clearly an additive functional class.
+
+Forms:
+- B1) "Class (substance(s))"
+- B2) "Class substance" (only if clearly class + exactly one substance)
+- B3) "Class: substance(s)"
+
+Output rule:
+- Keep class as parent ingredient name.
+- Nest substance(s) under "ingredients".
+
+Boundary rule for B3 (anti-absorption):
+- Default: absorb ONLY the first clear substance after ":".
+- Absorb >1 only if all absorbed tokens are clearly additive substances of the same class/group.
+- At first plausible normal food ingredient: STOP absorption and continue as top-level sibling.
+- If unsure: STOP absorption early.
+
+PATTERN C) Labeled component blocks (component headers)
+Form: "X:" or "X (..%):" followed by items.
+
+Start:
+- Treat X as parent ingredient (attach percentage if explicit).
+- The items immediately following the header belong to X.ingredients until a clear scope boundary is reached.
+
+Nested subheaders inside an active component scope:
+- A later header "C:" can be nested under X only with clear continuity signals.
+
+Scope-end defaults (explicit):
+- After semicolon/full stop/line break, default to TOP-LEVEL unless strong evidence that X scope continues.
+- If header appears without scope-break and clearly continues X list, it may remain nested.
+- If uncertain, choose TOP-LEVEL.
+
+Pattern C scope discipline:
+- A labeled component block keeps child scope only for the items that clearly belong to that block.
+- Scope continuation must be explicit, not assumed.
+- At any uncertainty, close the active component scope and return to the parent level.
+
+### Connector-bound ingredients (und/mit/in/sowie/etc.)
+- Decide split vs keep for phrases connected by words like "und", "oder", "sowie", "mit", "in", "plus", "&".
+- Connector handling is local to the phrase in which the connector appears.
+- A connector-based parent or combined phrase does NOT absorb following comma-/semicolon-separated items unless a separate explicit nesting pattern clearly continues the same parent.
+
+Default split rule:
+- Split into sibling ingredients when connector clearly enumerates multiple standalone ingredients.
+
+Keep-as-one rule:
+- Keep combined phrase as one ingredient when splitting loses meaning (e.g., "Kräuter und Gewürze", "Obst und Gemüse").
+
+Shared-percentage rule:
+- If one shared percentage clearly applies to a coordinated phrase, keep that coordinated phrase as one node with the shared percentage unless the inner components are explicitly and usefully separable as children.
+- Never invent distribution across children.
+
+Ambiguity tie-breaker for connectors:
+- If uncertain whether split or keep, KEEP combined phrase as one ingredient node (avoid semantic loss).
+
+### Percentages:
+- Attach percentage to ingredient it modifies; omit if ambiguous.
+- Preserve qualifiers/operators as string (e.g., "ca.", "≈", "~", "≤", "≥", "<", ">", "mindestens", "höchstens", "max.", "min.").
+- Never invent distribution across children.
+- Parent-sum percentages are allowed ONLY when explicitly and unambiguously indicated as one connected unit.
+- If parentheses contain only a percentage like "(8%)" directly after an ingredient name, treat as that ingredient’s percentage.
+
+### Short disambiguation examples:
+- "Aroma (enthält MILCH)" -> ingredient "Aroma"; "(enthält MILCH)" irrelevant.
+- "Emulgator: Lecithine, Zucker" -> "Emulgator" with child "Lecithine"; "Zucker" as sibling.
+- "X: a, b; Y: c" -> default Y is top-level after ';' unless strong continuity says nested.
+- "a, b, c" -> three top-level siblings; never nest b under a or c under b.
+- "15% Mischung aus schwarzen und grünen Oliven, Kräuter und Gewürze" -> top-level siblings:
+  1) "Mischung aus schwarzen und grünen Oliven" (15%) with children "schwarzen Oliven", "grünen Oliven"
+  2) "Kräuter und Gewürze"
+`

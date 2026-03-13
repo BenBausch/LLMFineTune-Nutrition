@@ -1,0 +1,161 @@
+# LLM Fine-tuning Configuration for German Ingredient Extraction
+# Model: Qwen2.5-7B-Instruct with QLoRA
+
+# =============================================================================
+# Model Configuration
+# =============================================================================
+model:
+  name: "Qwen/Qwen2.5-7B-Instruct"
+  # 4-bit quantization settings for QLoRA
+  load_in_4bit: true
+  bnb_4bit_compute_dtype: "bfloat16"
+  bnb_4bit_quant_type: "nf4"
+  bnb_4bit_use_double_quant: true
+  # Trust remote code for Qwen models
+  trust_remote_code: true
+  # Use flash attention if available
+  attn_implementation: "flash_attention_2"  # or "sdpa" or "eager"
+
+# =============================================================================
+# LoRA Configuration (optimized for small dataset)
+# =============================================================================
+lora:
+  r: 16                    # Lower rank for small dataset (prevents overfitting)
+  lora_alpha: 32           # Scaling factor (typically 2x r)
+  lora_dropout: 0.1        # Higher dropout for regularization
+  bias: "none"             # Don't train bias terms
+  task_type: "CAUSAL_LM"
+  # Target all linear layers for best results
+  target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - gate_proj
+    - up_proj
+    - down_proj
+
+# =============================================================================
+# Training Configuration
+# =============================================================================
+training:
+  output_dir: "outputs/checkpoints"
+  
+  # Training hyperparameters (tuned for small dataset)
+  num_train_epochs: 3
+  per_device_train_batch_size: 2
+  per_device_eval_batch_size: 2
+  gradient_accumulation_steps: 4    # Effective batch size = 2 * 4 = 8
+  
+  # Optimizer settings
+  learning_rate: 2.0e-4
+  weight_decay: 0.01
+  warmup_ratio: 0.1
+  lr_scheduler_type: "cosine"
+  
+  # Precision
+  fp16: false
+  bf16: true                        # Use bfloat16 for better stability
+  
+  # Gradient settings
+  max_grad_norm: 1.0
+  gradient_checkpointing: true      # Save memory
+  
+  # Logging
+  logging_dir: "outputs/logs"
+  logging_steps: 5
+  report_to: "wandb"                # or "none" to disable
+  
+  # Checkpointing
+  save_strategy: "epoch"
+  save_total_limit: 3
+  
+  # Evaluation
+  eval_strategy: "epoch"
+  load_best_model_at_end: true
+  metric_for_best_model: "eval_loss"
+  greater_is_better: false
+  
+  # Reproducibility
+  seed: 42
+  data_seed: 42
+
+# =============================================================================
+# Data Configuration
+# =============================================================================
+data:
+  data_dir: "data"
+  train_split_file: "train.txt"
+  val_split_file: "val.txt"
+  test_split_file: "test.txt"
+  
+  # Maximum sequence length (ingredient lists can be long)
+  max_seq_length: 4096
+  
+  # Truncation settings
+  truncation: true
+  padding: false                    # Dynamic padding is more efficient
+  
+  # Data augmentation (for small datasets)
+  augmentation:
+    enabled: true
+    num_augmented_copies: 2         # Create N augmented copies per example
+    # Augmentation strategies
+    whitespace_variation: true
+    footnote_marker_variation: true
+    percentage_format_variation: true
+    punctuation_variation: true
+
+# =============================================================================
+# System Prompt Configuration
+# =============================================================================
+prompt:
+  # Use the v3 prompt from assets/schema-with-example.txt
+  version: "v3"
+  # Or specify a custom system prompt file
+  # custom_prompt_file: "assets/custom_prompt.txt"
+
+# =============================================================================
+# Weights & Biases Configuration
+# =============================================================================
+wandb:
+  project: "ingredient-extraction"
+  entity: null                      # Your W&B username or team name
+  name: null                        # Run name (auto-generated if null)
+  tags:
+    - "qwen2.5-7b"
+    - "qlora"
+    - "german"
+    - "ingredient-extraction"
+
+# =============================================================================
+# Inference Configuration
+# =============================================================================
+inference:
+  # Generation settings
+  max_new_tokens: 4096              # Max output length
+  temperature: 0.1                  # Low temperature for deterministic output
+  top_p: 0.9
+  do_sample: false                  # Greedy decoding for consistency
+  num_beams: 1
+  
+  # Model loading for inference
+  load_in_4bit: true                # Use 4-bit for inference too
+  device_map: "auto"
+
+# =============================================================================
+# Evaluation Configuration
+# =============================================================================
+evaluation:
+  # Metrics to compute
+  metrics:
+    - json_valid_rate
+    - schema_valid_rate
+    - exact_match
+    - ingredient_f1
+    - nesting_accuracy
+    - percentage_accuracy
+  
+  # Output settings
+  save_predictions: true
+  predictions_file: "outputs/predictions.jsonl"

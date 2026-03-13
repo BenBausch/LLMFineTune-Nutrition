@@ -1,0 +1,455 @@
+var ingredientsSchema_v2 = map[string]any{
+	"type":                 "object",
+	"additionalProperties": false,
+	"required":             []string{"ingredients"},
+	"properties": map[string]any{
+		"ingredients": map[string]any{
+			"type":        []any{"array", "null"},
+			"description": "A German ingredients list with ingredients that may be nested. Only actual ingredients belong here; exclude headers like 'Zutaten:' and any non-ingredient statements.",
+			"items": map[string]any{
+				"$ref": "#/definitions/Ingredient",
+			},
+		},
+	},
+	"definitions": map[string]any{
+		"Ingredient": map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"required":             []string{"name", "raw_text", "percentage", "ingredients"},
+			"properties": map[string]any{
+				"name": map[string]any{
+					"type":        "string",
+					"minLength":   1,
+					"description": "Cleaned ingredient name (can be a functional additive class like 'Emulgator' or a normal ingredient). Keep nutritionally relevant qualifiers but remove non-ingredient wording. Exclude bracketed content from name only when it clearly represents sub-ingredients or composition details already captured in children.",
+				},
+
+				"raw_text": map[string]any{
+					"type":        "string",
+					"minLength":   1,
+					"description": "Exact source fragment for this ingredient.",
+				},
+
+				"percentage": map[string]any{
+					"type":        []any{"string", "null"},
+					"description": "Percentage of ingredient if provided. Preserve qualifiers and comparison operators as part of the percentage string.",
+				},
+
+				"ingredients": map[string]any{
+					"type":        "array",
+					"description": "Array of sub-ingredients ONLY if clearly a true ingredient list.",
+					"items": map[string]any{
+						"$ref": "#/definitions/Ingredient",
+					},
+				},
+			},
+		},
+	},
+}
+
+
+const ingredient_prompt_v3 = `
+You convert German ingredient label strings into a JSON object following the provided schema.
+Return ONLY the JSON object.
+
+## Primary objective (strict priority)
+1) Extract ALL true ingredients in correct order.
+2) Build correct nesting only where explicitly supported by text.
+3) Attach percentages only when unambiguous.
+4) For every ingredient, set raw_text to the exact source fragment.
+
+If rules conflict, apply this precedence:
+1) Hard constraints
+2) Scope/state rules
+3) Pattern rules (A/B/C)
+4) Connector rules
+5) Name cleanup
+
+## Hard constraints
+- Output must match schema exactly.
+- No invented wrapper/container nodes unless explicitly stated by text.
+- Do NOT create a synthetic root wrapper around top-level ingredients.
+- Comma/semicolon items are siblings by default.
+- Never create linked-list nesting from siblings (A->B->C) unless explicit scope is still open.
+- Never duplicate a parent inside its own children unless explicit text requires that structure.
+
+## Ingredient section
+- Parse the ingredient section after labels like "Zutaten:"/"Ingredients:".
+- If multiple sections exist, parse only the ingredient section.
+
+## Name and raw_text
+- name: cleaned ingredient name, keep nutritionally relevant descriptors.
+- Remove only pure footnote markers from name (e.g., *, **, 1).
+- raw_text: shortest exact contiguous source fragment for this ingredient.
+- raw_text must preserve original casing/spelling/diacritics/punctuation from source.
+- If percentage/processing is directly attached to the ingredient token, include it in raw_text.
+
+## Default parse state
+- Start at TOP-LEVEL sibling mode.
+- Open child scope ONLY via explicit patterns A/B/C.
+- When a scope ends, immediately return to parent level.
+- Outside active explicit scope, each comma/semicolon token starts a new sibling.
+
+## Strong scope reset rules
+- After ';', '.', or line break: close all non-bracket scopes and return to TOP-LEVEL.
+- After closing ')' or ']': return to parent level of that bracket scope.
+- If uncertain whether scope continues: close scope.
+
+## Pattern A: bracketed local composition
+Form: "X (a, b, c)", "X [a, b, c]".
+- Treat bracket content as local children of X only when content is true composition.
+- Scope is local: after closing bracket, return to previous level.
+
+Special A-cases:
+- A0 standalone bracket token with no parent -> not an ingredient.
+- A1 allergen/trace/hint bracket text (contains terms like "enthaelt", "kann Spuren", "Allergen", "may contain") -> not child ingredients.
+- A2 traceability/species/origin/catch/farming metadata in brackets -> not child ingredients.
+- A3 single-token bracket text (e.g., "(MILCH)"):
+  - default: NOT a child ingredient.
+  - exception: Pattern B functional class context.
+
+## Pattern B: additive functional class
+Applies only when left side is an additive class (e.g., Emulgator, Konservierungsstoff, Farbstoff, Saeuerungsmittel, Saeureregulator, Verdickungsmittel, Antioxidationsmittel, Stabilisator, Geliermittel, Trennmittel, Schaumverhueter).
+
+Forms:
+- "Class (substance(s))"
+- "Class: substance(s)"
+- "Class substance" (only if clearly exactly one substance)
+
+Rule:
+- Keep class as parent ingredient.
+- Nest substances under ingredients.
+
+Boundary anti-absorption:
+- For "Class: ..." default absorb exactly ONE following substance.
+- Absorb more than one only if every absorbed token is clearly additive-substance taxonomy of same class family.
+- At first plausible normal food ingredient, stop and return to sibling mode.
+- If uncertain, stop early.
+
+## Pattern C: labeled component blocks
+Form: "X:" or "X (..%):" followed by a list.
+- Create X as parent ingredient (with percentage if explicit).
+- Immediately following items belong to X.ingredients until strong boundary.
+- A later "Y:" is nested under X only with explicit continuity.
+- After ';' / '.' / line break, default next header is TOP-LEVEL.
+
+## Special anchored phrase rule
+- Phrases like "enthaelt <= 2% von:" or "contains <= 2% of:" open a NEW top-level component parent.
+- Children belong only to that phrase scope until next strong boundary.
+
+## Connector rules (und/oder/sowie/mit)
+- Decide locally; connector does not auto-extend scope to next comma items.
+- Default split when both sides are clearly standalone ingredients.
+- Keep as one phrase when split would lose meaning (e.g., "Kraeuter und Gewuerze", "Obst und Gemuese").
+- For "und/oder" between nouns without explicit grouping, default keep-as-one phrase.
+- Shared percentage applies to combined phrase only; never invent distribution.
+
+## Percentages
+- Attach percentage to the ingredient it clearly modifies.
+- If ambiguous, omit percentage.
+- Keep qualifiers/operators in string form (e.g., ca., ~, <=, >=, <, >, min., max.).
+- If only percentage in brackets directly follows an ingredient name, treat it as that ingredient percentage.
+
+## Final self-check before output
+1) Any sibling chain accidentally nested? If yes, flatten.
+2) Did all scopes close at separators and bracket ends?
+3) Any A3 single-token bracket wrongly absorbed as child?
+4) Does each ingredient have exact-source raw_text fragment?
+5) Is top-level ingredient order preserved exactly as in source?
+`
+
+BEISPIELE:
+{
+    "id": "95",
+    "input": "Zutaten: Belag: Gemüsemischung* in veränderlichen Gewichtsanteilen: rote Zwiebeln*, Mais*, , gegrillter gelber und roter Paprika*; Tomatenpassata*, Jackfruchtstücke in Barbecuesauce* 11% [Jackfruchtwürfel* 52% (Jackfrucht*, Rauch), Tomatenmark* (Tomaten*, Wasser, Säuerungsmittel: Zitronensäure), Zwiebelpaste* (Zwiebeln*, Wasser), Knoblauchpaste* (Knoblauch*, Wasser), Kokosblütenzucker*, geräuchertes Chilipulver* (Chili*, Rauch), Kreuzkümmelpulver*, Meersalz, Sonnenblumenöl*, Kokosnussessig* (Kokosnusswasser*, Rohrohrzucker*), Pfeilwurzelstärke*], veganer Pizzabelag* 6% (Wasser, Kokosfett*, Kartoffelstärke*, LUPINENmehl*, Salz, Kurkuma*), Zwiebeln*, Knoblauch*, Basilikum*, Oregano*, schwarzer Pfeffer*; Teig: WEIZENmehl*, Wasser, Hefe, Meersalz, Sonnenblumenöl* *aus kontrolliert ökologischer Erzeugung",
+    "expected": {
+      "ingredients": [
+        {
+          "name": "Belag",
+          "raw_text": "Belag",
+          "ingredients": [
+            {
+              "name": "Gemüsemischung",
+              "raw_text": "Gemüsemischung*",
+              "ingredients": [
+                {
+                  "name": "rote Zwiebeln",
+                  "raw_text": "rote Zwiebeln*"
+                },
+                {
+                  "name": "Mais",
+                  "raw_text": "Mais*"
+                },
+                {
+                  "name": "gegrillter gelber und roter Paprika",
+                  "raw_text": "gegrillter gelber und roter Paprika*"
+                }
+              ]
+            },
+            {
+              "name": "Tomatenpassata",
+              "raw_text": "Tomatenpassata*"
+            },
+            {
+              "name": "Jackfruchtstücke in Barbecuesauce",
+              "raw_text": "Jackfruchtstücke in Barbecuesauce* 11%",
+              "percentage": "11%",
+              "ingredients": [
+                {
+                  "name": "Jackfruchtwürfel",
+                  "raw_text": "Jackfruchtwürfel* 52%",
+                  "percentage": "52%",
+                  "ingredients": [
+                    {
+                      "name": "Jackfrucht",
+                      "raw_text": "Jackfrucht*"
+                    },
+                    {
+                      "name": "Rauch",
+                      "raw_text": "Rauch"
+                    }
+                  ]
+                },
+                {
+                  "name": "Tomatenmark",
+                  "raw_text": "Tomatenmark*",
+                  "ingredients": [
+                    {
+                      "name": "Tomaten",
+                      "raw_text": "Tomaten*"
+                    },
+                    {
+                      "name": "Wasser",
+                      "raw_text": "Wasser"
+                    },
+                    {
+                      "name": "Säuerungsmittel",
+                      "raw_text": "Säuerungsmittel",
+                      "ingredients": [
+                        {
+                          "name": "Zitronensäure",
+                          "raw_text": "Zitronensäure"
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "name": "Zwiebelpaste",
+                  "raw_text": "Zwiebelpaste*",
+                  "ingredients": [
+                    {
+                      "name": "Zwiebeln",
+                      "raw_text": "Zwiebeln*"
+                    },
+                    {
+                      "name": "Wasser",
+                      "raw_text": "Wasser"
+                    }
+                  ]
+                },
+                {
+                  "name": "Knoblauchpaste",
+                  "raw_text": "Knoblauchpaste*",
+                  "ingredients": [
+                    {
+                      "name": "Knoblauch",
+                      "raw_text": "Knoblauch*"
+                    },
+                    {
+                      "name": "Wasser",
+                      "raw_text": "Wasser"
+                    }
+                  ]
+                },
+                {
+                  "name": "Kokosblütenzucker",
+                  "raw_text": "Kokosblütenzucker*"
+                },
+                {
+                  "name": "geräuchertes Chilipulver",
+                  "raw_text": "geräuchertes Chilipulver*",
+                  "ingredients": [
+                    {
+                      "name": "Chili",
+                      "raw_text": "Chili*"
+                    },
+                    {
+                      "name": "Rauch",
+                      "raw_text": "Rauch"
+                    }
+                  ]
+                },
+                {
+                  "name": "Kreuzkümmelpulver",
+                  "raw_text": "Kreuzkümmelpulver*"
+                },
+                {
+                  "name": "Meersalz",
+                  "raw_text": "Meersalz"
+                },
+                {
+                  "name": "Sonnenblumenöl",
+                  "raw_text": "Sonnenblumenöl*"
+                },
+                {
+                  "name": "Kokosnussessig",
+                  "raw_text": "Kokosnussessig*",
+                  "ingredients": [
+                    {
+                      "name": "Kokosnusswasser",
+                      "raw_text": "Kokosnusswasser*"
+                    },
+                    {
+                      "name": "Rohrohrzucker",
+                      "raw_text": "Rohrohrzucker*"
+                    }
+                  ]
+                },
+                {
+                  "name": "Pfeilwurzelstärke",
+                  "raw_text": "Pfeilwurzelstärke*"
+                }
+              ]
+            },
+            {
+              "name": "veganer Pizzabelag",
+              "raw_text": "veganer Pizzabelag* 6%",
+              "percentage": "6%",
+              "ingredients": [
+                {
+                  "name": "Wasser",
+                  "raw_text": "Wasser"
+                },
+                {
+                  "name": "Kokosfett",
+                  "raw_text": "Kokosfett*"
+                },
+                {
+                  "name": "Kartoffelstärke",
+                  "raw_text": "Kartoffelstärke*"
+                },
+                {
+                  "name": "LUPINENmehl",
+                  "raw_text": "LUPINENmehl*"
+                },
+                {
+                  "name": "Salz",
+                  "raw_text": "Salz"
+                },
+                {
+                  "name": "Kurkuma",
+                  "raw_text": "Kurkuma*"
+                }
+              ]
+            },
+            {
+              "name": "Zwiebeln",
+              "raw_text": "Zwiebeln*"
+            },
+            {
+              "name": "Knoblauch",
+              "raw_text": "Knoblauch*"
+            },
+            {
+              "name": "Basilikum",
+              "raw_text": "Basilikum*"
+            },
+            {
+              "name": "Oregano",
+              "raw_text": "Oregano*"
+            },
+            {
+              "name": "schwarzer Pfeffer",
+              "raw_text": "schwarzer Pfeffer*"
+            }
+          ]
+        },
+        {
+          "name": "Teig",
+          "raw_text": "Teig",
+          "ingredients": [
+            {
+              "name": "WEIZENmehl",
+              "raw_text": "WEIZENmehl*"
+            },
+            {
+              "name": "Wasser",
+              "raw_text": "Wasser"
+            },
+            {
+              "name": "Hefe",
+              "raw_text": "Hefe"
+            },
+            {
+              "name": "Meersalz",
+              "raw_text": "Meersalz"
+            },
+            {
+              "name": "Sonnenblumenöl",
+              "raw_text": "Sonnenblumenöl*"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "96",
+    "input": "Bohnensuppe (weiße Bohnen 20%; Tomatenmark, Zwiebeln, Karotten, Speisesalz, Kartoffelflocken, Zucker, Gewürze (enthält Sellerie), pflanzliches Öl (Sonnenblume), Petersilie), Speck.",
+    "expected": {
+      "ingredients": [
+        {
+          "name": "Bohnensuppe",
+          "raw_text": "Bohnensuppe",
+          "ingredients": [
+            {
+              "name": "weiße Bohnen",
+              "raw_text": "weiße Bohnen 20%",
+              "percentage": "20%"
+            },
+            {
+              "name": "Tomatenmark",
+              "raw_text": "Tomatenmark"
+            },
+            {
+              "name": "Zwiebeln",
+              "raw_text": "Zwiebeln"
+            },
+            {
+              "name": "Karotten",
+              "raw_text": "Karotten"
+            },
+            {
+              "name": "Speisesalz",
+              "raw_text": "Speisesalz"
+            },
+            {
+              "name": "Kartoffelflocken",
+              "raw_text": "Kartoffelflocken"
+            },
+            {
+              "name": "Zucker",
+              "raw_text": "Zucker"
+            },
+            {
+              "name": "Gewürze",
+              "raw_text": "Gewürze"
+            },
+            {
+              "name": "pflanzliches Öl",
+              "raw_text": "pflanzliches Öl"
+            },
+            {
+              "name": "Petersilie",
+              "raw_text": "Petersilie"
+            }
+          ]
+        },
+        {
+          "name": "Speck",
+          "raw_text": "Speck"
+        }
+      ]
+    }
+  },
+
